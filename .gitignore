@@ -1,0 +1,14 @@
+#Build artifacts
+/build/
+*.o
+*.out
+*.ii
+*.s
+
+#Generated example executable
+/examples/Linux_basics/hello
+
+#Editor and temporary files
+*.swp
+*.tmp
+.DS_Store
