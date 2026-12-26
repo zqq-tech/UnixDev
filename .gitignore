@@ -1,14 +1,19 @@
-#Build artifacts
+# Build artifacts
 /build/
 *.o
 *.out
 *.ii
 *.s
 
-#Generated example executable
-/examples/Linux_basics/hello
+# Generated example executables
+/examples/linux_basics/hello
 
-#Editor and temporary files
+# UnixShare runtime files
+/downloads/
+/shared_files/*
+*.log
+
+# Editor and temporary files
 *.swp
 *.tmp
 .DS_Store
