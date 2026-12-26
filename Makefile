@@ -9,9 +9,12 @@ BUILD_DIR := build/unixshare
 COMMON_SRC := src/common/net.cpp \
               src/common/file_manager.cpp
 
-SERVER_SRC := src/server/main.cpp $(COMMON_SRC)
+SERVER_SRC := src/server/main.cpp \
+              src/server/thread_pool.cpp \
+              $(COMMON_SRC)
 
-CLIENT_SRC := src/client/main.cpp $(COMMON_SRC)
+CLIENT_SRC := src/client/main.cpp \
+              $(COMMON_SRC)
 
 HEADERS := $(wildcard include/unixshare/*.hpp)
 
