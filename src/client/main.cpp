@@ -6,10 +6,15 @@
 #include <charconv>
 #include <algorithm>
 #include <filesystem>
+#include <iomanip>
+#include <sstream>
+#include <chrono>
+#include <thread>
 
 #include <unistd.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <netinet/in.h>
 
 #include "unixshare/net.hpp"
@@ -19,6 +24,115 @@ using namespace std;
 using namespace unixshare;
 
 namespace fs = filesystem;
+
+using Clock = chrono::steady_clock;
+
+constexpr int SOCKET_TIMEOUT = 30;
+
+// 演示模式：最大接收速度约 4 MiB/s
+constexpr double DEMO_RATE = 4.0 * 1024 * 1024;
+
+// 自动关闭 Socket
+struct FdGuard
+{
+    int fd;
+
+    explicit FdGuard(int value)
+        : fd(value)
+    {
+    }
+
+    FdGuard(const FdGuard&) = delete;
+
+    FdGuard& operator=(const FdGuard&) = delete;
+
+    ~FdGuard()
+    {
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+    }
+};
+
+// 将字节数转换为易读格式
+string format_bytes(uint64_t bytes)
+{
+    const char* units[] = {
+        "B", "KiB", "MiB", "GiB", "TiB"
+    };
+
+    double value = static_cast<double>(bytes);
+
+    int unit = 0;
+
+    while (value >= 1024.0 && unit < 4)
+    {
+        value /= 1024.0;
+
+        ++unit;
+    }
+
+    ostringstream output;
+
+    output << fixed
+           << setprecision(unit == 0 ? 0 : 2)
+           << value
+           << " "
+           << units[unit];
+
+    return output.str();
+}
+
+// 显示下载进度条
+void show_progress(
+    uint64_t received,
+    uint64_t total,
+    Clock::time_point started)
+{
+    constexpr int BAR_WIDTH = 30;
+
+    double ratio = total == 0
+        ? 1.0
+        : static_cast<double>(received) / total;
+
+    ratio = min(ratio, 1.0);
+
+    int filled = static_cast<int>(
+        ratio * BAR_WIDTH
+    );
+
+    double elapsed = chrono::duration<double>(
+        Clock::now() - started
+    ).count();
+
+    double speed = elapsed > 0
+        ? received / elapsed / (1024.0 * 1024.0)
+        : 0.0;
+
+    ostringstream output;
+
+    output << "\r["
+           << string(filled, '=')
+           << string(BAR_WIDTH - filled, ' ')
+           << "] "
+           << setw(3)
+           << static_cast<int>(ratio * 100)
+           << "%  "
+           << format_bytes(received)
+           << " / "
+           << format_bytes(total)
+           << "  "
+           << fixed
+           << setprecision(2)
+           << speed
+           << " MiB/s"
+           << "  "
+           << elapsed
+           << "s     ";
+
+    cout << output.str() << flush;
+}
 
 // 连接服务器
 int connect_server()
@@ -35,6 +149,26 @@ int connect_server()
         return -1;
     }
 
+    timeval timeout{SOCKET_TIMEOUT, 0};
+
+    if (setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_RCVTIMEO,
+            &timeout,
+            sizeof(timeout)) == -1 ||
+        setsockopt(
+            fd,
+            SOL_SOCKET,
+            SO_SNDTIMEO,
+            &timeout,
+            sizeof(timeout)) == -1)
+    {
+        perror("setsockopt");
+        close(fd);
+        return -1;
+    }
+
     sockaddr_in address{};
 
     address.sin_family = AF_INET;
@@ -47,7 +181,12 @@ int connect_server()
             sizeof(address)) == -1)
     {
         perror("connect");
+
+        cerr << "连接服务器失败，请检查服务器是否启动。"
+             << endl;
+
         close(fd);
+
         return -1;
     }
 
@@ -55,7 +194,9 @@ int connect_server()
 }
 
 // 解析服务器返回的数据长度
-bool parse_size(const string& header, uint64_t& size)
+bool parse_size(
+    const string& header,
+    uint64_t& size)
 {
     if (header.rfind("OK ", 0) != 0)
     {
@@ -63,15 +204,21 @@ bool parse_size(const string& header, uint64_t& size)
     }
 
     const char* begin = header.data() + 3;
-    const char* end = header.data() + header.size();
 
-    auto result = from_chars(begin, end, size);
+    const char* end =
+        header.data() + header.size();
+
+    auto result = from_chars(
+        begin,
+        end,
+        size
+    );
 
     return result.ec == errc{} &&
            result.ptr == end;
 }
 
-// 保证数据全部写入
+// 完整写入数据
 bool write_all(
     int fd,
     const char* data,
@@ -103,20 +250,41 @@ bool write_all(
     return true;
 }
 
-// 接收指定长度的数据，写入目标文件描述符
+// 接收指定长度的数据
 bool receive_payload(
     int socket_fd,
     int output_fd,
-    uint64_t size)
+    uint64_t size,
+    bool display_progress = false,
+    bool demo_mode = false)
 {
     char buffer[65536];
 
-    uint64_t remaining = size;
+    uint64_t received = 0;
 
-    while (remaining > 0)
+    auto started = Clock::now();
+
+    auto last_update = started;
+
+    if (display_progress && size > 0)
     {
+        show_progress(
+            0,
+            size,
+            started
+        );
+    }
+
+    while (received < size)
+    {
+        uint64_t remaining =
+            size - received;
+
         size_t wanted = static_cast<size_t>(
-            min<uint64_t>(remaining, sizeof(buffer))
+            min<uint64_t>(
+                remaining,
+                sizeof(buffer)
+            )
         );
 
         ssize_t n = recv(
@@ -133,6 +301,11 @@ bool receive_payload(
 
         if (n <= 0)
         {
+            if (display_progress)
+            {
+                cout << endl;
+            }
+
             return false;
         }
 
@@ -141,16 +314,96 @@ bool receive_payload(
                 buffer,
                 static_cast<size_t>(n)))
         {
+            if (display_progress)
+            {
+                cout << endl;
+            }
+
             return false;
         }
 
-        remaining -= static_cast<uint64_t>(n);
+        received += static_cast<uint64_t>(n);
+
+        // 演示限速：控制累计接收速度
+        if (demo_mode)
+        {
+            double expected_seconds =
+                received / DEMO_RATE;
+
+            auto expected_time =
+                started +
+                chrono::duration_cast<Clock::duration>(
+                    chrono::duration<double>(
+                        expected_seconds
+                    )
+                );
+
+            this_thread::sleep_until(
+                expected_time
+            );
+        }
+
+        auto now = Clock::now();
+
+        // 每隔至少 100ms 刷新一次进度
+        if (display_progress &&
+            received < size &&
+            now - last_update >=
+                chrono::milliseconds(100))
+        {
+            show_progress(
+                received,
+                size,
+                started
+            );
+
+            last_update = now;
+        }
+    }
+
+    if (display_progress)
+    {
+        show_progress(
+            received,
+            size,
+            started
+        );
+
+        cout << endl;
     }
 
     return true;
 }
 
-// 获取文件列表
+// 测试服务器连接
+bool request_ping(int fd)
+{
+    if (!send_all(fd, "PING\n"))
+    {
+        return false;
+    }
+
+    string response;
+
+    if (!recv_line(fd, response))
+    {
+        return false;
+    }
+
+    if (response != "PONG")
+    {
+        cerr << response << endl;
+
+        return false;
+    }
+
+    cout << "服务器连接正常："
+         << response << endl;
+
+    return true;
+}
+
+// 查看共享文件
 bool request_list(int fd)
 {
     if (!send_all(fd, "LIST\n"))
@@ -170,34 +423,49 @@ bool request_list(int fd)
     if (!parse_size(header, size))
     {
         cerr << header << endl;
+
         return false;
     }
 
-    cout << "===== Shared Files =====" << endl;
+    cout << endl;
+
+    cout << "========== 共享文件列表 =========="
+         << endl;
 
     if (size == 0)
     {
-        cout << "(empty)" << endl;
+        cout << "暂无共享文件。" << endl;
+
         return true;
     }
 
-    return receive_payload(
+    bool success = receive_payload(
         fd,
         STDOUT_FILENO,
         size
     );
+
+    cout << "=================================="
+         << endl;
+
+    return success;
 }
 
-// 下载文件
-bool request_get(int fd, const string& filename)
+// 下载指定文件
+bool request_get(
+    int fd,
+    const string& filename,
+    bool demo_mode)
 {
     if (!valid_filename(filename))
     {
-        cerr << "Invalid filename." << endl;
+        cerr << "文件名不合法。" << endl;
+
         return false;
     }
 
-    string command = "GET " + filename + "\n";
+    string command =
+        "GET " + filename + "\n";
 
     if (!send_all(fd, command))
     {
@@ -215,18 +483,23 @@ bool request_get(int fd, const string& filename)
 
     if (!parse_size(header, size))
     {
-        cerr << header << endl;
+        cerr << "服务器响应：" << header << endl;
+
         return false;
     }
 
     error_code ec;
 
-    fs::create_directories("downloads", ec);
+    fs::create_directories(
+        "downloads",
+        ec
+    );
 
     if (ec)
     {
-        cerr << "Cannot create downloads directory."
+        cerr << "无法创建下载目录。"
              << endl;
+
         return false;
     }
 
@@ -240,17 +513,38 @@ bool request_get(int fd, const string& filename)
 
     if (file_fd == -1)
     {
-        perror("open download file");
+        if (errno == EEXIST)
+        {
+            cerr << "同名文件已存在，取消下载："
+                 << path << endl;
+        }
+        else
+        {
+            perror("open download file");
+        }
+
         return false;
     }
 
-    cout << "Downloading: " << filename << endl;
-    cout << "File size: " << size << " bytes" << endl;
+    cout << endl;
+
+    cout << "正在下载：" << filename << endl;
+
+    cout << "文件大小：" << format_bytes(size)
+         << endl;
+
+    if (demo_mode)
+    {
+        cout << "演示模式：限速约 4 MiB/s"
+             << endl;
+    }
 
     bool success = receive_payload(
         fd,
         file_fd,
-        size
+        size,
+        true,
+        demo_mode
     );
 
     if (close(file_fd) == -1)
@@ -262,74 +556,248 @@ bool request_get(int fd, const string& filename)
     {
         unlink(path.c_str());
 
-        cerr << "Download failed. Incomplete file removed."
+        cerr << "下载失败，已清理不完整文件。"
              << endl;
 
         return false;
     }
 
-    cout << "Download completed." << endl;
-    cout << "Saved to: " << path << endl;
+    cout << "下载完成！" << endl;
+
+    cout << "保存路径：" << path << endl;
 
     return true;
 }
 
-int main(int argc, char* argv[])
+// 执行一条完整请求
+bool execute_request(
+    const string& command,
+    const string& filename,
+    bool demo_mode)
 {
-    string command = argc >= 2 ? argv[1] : "ping";
-
-    if (!(
-        (command == "ping" && argc <= 2) ||
-        (command == "list" && argc == 2) ||
-        (command == "get" && argc == 3)
-    ))
+    if (command == "get" &&
+        !valid_filename(filename))
     {
-        cerr << "Usage:" << endl;
-        cerr << "  " << argv[0] << " ping" << endl;
-        cerr << "  " << argv[0] << " list" << endl;
-        cerr << "  " << argv[0] << " get <filename>"
-             << endl;
+        cerr << "文件名不合法。" << endl;
 
-        return 1;
+        return false;
     }
 
     int fd = connect_server();
 
     if (fd == -1)
     {
-        return 1;
+        return false;
     }
 
-    bool success = false;
+    FdGuard guard{fd};
 
     if (command == "ping")
     {
-        string response;
+        return request_ping(fd);
+    }
 
-        success = send_all(fd, "PING\n") &&
-                  recv_line(fd, response) &&
-                  response == "PONG";
+    if (command == "list")
+    {
+        return request_list(fd);
+    }
 
-        if (success)
+    if (command == "get")
+    {
+        return request_get(
+            fd,
+            filename,
+            demo_mode
+        );
+    }
+
+    return false;
+}
+
+// 显示主菜单
+void show_menu(bool demo_mode)
+{
+    cout << endl;
+
+    cout << "=================================="
+         << endl;
+
+    cout << "     UnixShare 文件共享系统"
+         << endl;
+
+    cout << "=================================="
+         << endl;
+
+    cout << "服务器：127.0.0.1:"
+         << DEFAULT_PORT << endl;
+
+    if (demo_mode)
+    {
+        cout << "当前模式：限速演示"
+             << endl;
+    }
+
+    cout << "----------------------------------"
+         << endl;
+
+    cout << "1. 测试服务器连接" << endl;
+    cout << "2. 查看共享文件" << endl;
+    cout << "3. 下载指定文件" << endl;
+    cout << "0. 退出系统" << endl;
+
+    cout << "----------------------------------"
+         << endl;
+
+    cout << "请选择功能：" << flush;
+}
+
+// 交互式客户端
+int run_menu(bool demo_mode)
+{
+    while (true)
+    {
+        show_menu(demo_mode);
+
+        string choice;
+
+        if (!getline(cin, choice))
         {
-            cout << "Connection successful: "
-                 << response << endl;
+            break;
+        }
+
+        if (choice == "0")
+        {
+            cout << "感谢使用 UnixShare！"
+                 << endl;
+
+            break;
+        }
+
+        bool success = false;
+
+        if (choice == "1")
+        {
+            success = execute_request(
+                "ping",
+                "",
+                demo_mode
+            );
+        }
+        else if (choice == "2")
+        {
+            success = execute_request(
+                "list",
+                "",
+                demo_mode
+            );
+        }
+        else if (choice == "3")
+        {
+            cout << "请输入文件名：" << flush;
+
+            string filename;
+
+            if (!getline(cin, filename))
+            {
+                break;
+            }
+
+            success = execute_request(
+                "get",
+                filename,
+                demo_mode
+            );
+        }
+        else
+        {
+            cout << "无效选项，请重新输入。"
+                 << endl;
+
+            continue;
+        }
+
+        if (!success)
+        {
+            cerr << "操作失败。"
+                 << endl;
         }
     }
-    else if (command == "list")
+
+    return 0;
+}
+
+// 显示命令行帮助
+void show_usage(const char* program)
+{
+    cout << "Usage:" << endl;
+
+    cout << "  " << program
+         << " [--demo]" << endl;
+
+    cout << "  " << program
+         << " ping" << endl;
+
+    cout << "  " << program
+         << " list" << endl;
+
+    cout << "  " << program
+         << " [--demo] get <filename>"
+         << endl;
+}
+
+// 主函数
+int main(int argc, char* argv[])
+{
+    bool demo_mode = false;
+
+    int first = 1;
+
+    // 判断是否启用限速演示模式
+    if (argc > 1 &&
+        string(argv[1]) == "--demo")
     {
-        success = request_list(fd);
-    }
-    else if (command == "get")
-    {
-        success = request_get(fd, argv[2]);
+        demo_mode = true;
+
+        ++first;
     }
 
-    close(fd);
+    int remaining = argc - first;
 
-    if (!success)
+    // 没有指定命令时进入交互菜单
+    if (remaining == 0)
     {
-        cerr << "Request failed." << endl;
+        return run_menu(demo_mode);
+    }
+
+    string command = argv[first];
+
+    bool success = false;
+
+    // 保留原来的命令行使用方式
+    if ((command == "ping" ||
+         command == "list") &&
+        remaining == 1)
+    {
+        success = execute_request(
+            command,
+            "",
+            demo_mode
+        );
+    }
+    else if (command == "get" &&
+             remaining == 2)
+    {
+        success = execute_request(
+            command,
+            argv[first + 1],
+            demo_mode
+        );
+    }
+    else
+    {
+        show_usage(argv[0]);
+
+        return 1;
     }
 
     return success ? 0 : 1;
