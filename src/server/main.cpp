@@ -9,12 +9,18 @@
 #include <cstdint>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
+#include <chrono>
+#include <utility>
 
 #include <unistd.h>
+#include <fcntl.h>
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <sys/sendfile.h>
+#include <sys/epoll.h>
+#include <sys/signalfd.h>
 #include <netinet/in.h>
 
 #include "unixshare/net.hpp"
@@ -26,6 +32,22 @@ using namespace unixshare;
 
 namespace fs = filesystem;
 
+using Clock = chrono::steady_clock;
+
+// 服务器配置
+constexpr size_t WORKER_COUNT = 4;
+constexpr size_t MAX_PENDING_TASKS = 64;
+constexpr size_t MAX_CONNECTIONS = 256;
+constexpr size_t MAX_COMMAND_LENGTH = 1024;
+
+constexpr int MAX_EVENTS = 64;
+constexpr int COMMAND_TIMEOUT = 15;
+constexpr int SEND_TIMEOUT = 15;
+
+// epoll 特殊事件编号
+constexpr uint64_t LISTEN_EVENT = 0;
+constexpr uint64_t SIGNAL_EVENT = 1;
+
 // 日志互斥锁
 mutex log_mutex;
 
@@ -33,6 +55,15 @@ mutex log_mutex;
 struct FdGuard
 {
     int fd;
+
+    explicit FdGuard(int value)
+        : fd(value)
+    {
+    }
+
+    FdGuard(const FdGuard&) = delete;
+
+    FdGuard& operator=(const FdGuard&) = delete;
 
     ~FdGuard()
     {
@@ -43,7 +74,21 @@ struct FdGuard
     }
 };
 
-// 线程安全的日志输出
+// 等待接收命令的客户端
+struct Connection
+{
+    int fd;
+
+    string command;
+
+    Clock::time_point deadline;
+};
+
+// 客户端连接表
+using ConnectionMap =
+    unordered_map<uint64_t, Connection>;
+
+// 线程安全日志
 void log_message(
     const string& message,
     bool error = false)
@@ -61,7 +106,7 @@ void log_message(
 }
 
 // 初始化信号处理
-bool init_signals()
+int init_signals()
 {
     struct sigaction action{};
 
@@ -75,10 +120,92 @@ bool init_signals()
             nullptr) == -1)
     {
         perror("sigaction");
+        return -1;
+    }
+
+    // 将退出信号交给 signalfd 处理
+    sigset_t mask;
+
+    sigemptyset(&mask);
+
+    sigaddset(&mask, SIGINT);
+
+    sigaddset(&mask, SIGTERM);
+
+    // 在创建工作线程之前屏蔽信号
+    if (sigprocmask(
+            SIG_BLOCK,
+            &mask,
+            nullptr) == -1)
+    {
+        perror("sigprocmask");
+        return -1;
+    }
+
+    int fd = signalfd(
+        -1,
+        &mask,
+        SFD_NONBLOCK | SFD_CLOEXEC
+    );
+
+    if (fd == -1)
+    {
+        perror("signalfd");
+    }
+
+    return fd;
+}
+
+// 将文件描述符加入 epoll
+bool add_event(
+    int epoll_fd,
+    int fd,
+    uint64_t id,
+    uint32_t events)
+{
+    epoll_event event{};
+
+    event.events = events;
+
+    event.data.u64 = id;
+
+    return epoll_ctl(
+        epoll_fd,
+        EPOLL_CTL_ADD,
+        fd,
+        &event
+    ) == 0;
+}
+
+// 将客户端 Socket 恢复为阻塞模式
+bool set_blocking(int fd)
+{
+    int flags = fcntl(fd, F_GETFL, 0);
+
+    if (flags == -1)
+    {
         return false;
     }
 
-    return true;
+    return fcntl(
+        fd,
+        F_SETFL,
+        flags & ~O_NONBLOCK
+    ) != -1;
+}
+
+// 设置发送超时
+bool set_send_timeout(int fd)
+{
+    timeval timeout{SEND_TIMEOUT, 0};
+
+    return setsockopt(
+        fd,
+        SOL_SOCKET,
+        SO_SNDTIMEO,
+        &timeout,
+        sizeof(timeout)
+    ) == 0;
 }
 
 // 发送文件列表
@@ -101,18 +228,16 @@ bool handle_list(int client_fd)
            send_all(client_fd, files);
 }
 
-// 使用 sendfile 传输文件内容
+// sendfile 零拷贝传输
 bool send_file_content(
     int client_fd,
     int file_fd,
     uint64_t file_size)
 {
-    // 文件传输起始位置
     off_t offset = 0;
 
     uint64_t remaining = file_size;
 
-    // 单次最多传输 1 MiB
     constexpr size_t CHUNK_SIZE = 1024 * 1024;
 
     while (remaining > 0)
@@ -131,27 +256,24 @@ bool send_file_content(
             count
         );
 
-        // 被信号中断，重新尝试
         if (sent_bytes < 0 && errno == EINTR)
         {
             continue;
         }
 
-        // 发送失败
         if (sent_bytes < 0)
         {
-            int error_code = errno;
+            int code = errno;
 
             log_message(
                 "sendfile failed: " +
-                string(strerror(error_code)),
+                string(strerror(code)),
                 true
             );
 
             return false;
         }
 
-        // 提前到达文件末尾
         if (sent_bytes == 0)
         {
             log_message(
@@ -170,7 +292,7 @@ bool send_file_content(
     return true;
 }
 
-// 处理文件下载请求
+// 处理文件下载
 bool handle_get(
     int client_fd,
     const string& filename)
@@ -190,7 +312,6 @@ bool handle_get(
         );
     }
 
-    // 自动关闭文件描述符
     FdGuard file_guard{file_fd};
 
     log_message(
@@ -199,7 +320,6 @@ bool handle_get(
         " bytes"
     );
 
-    // 先发送文件长度
     string header =
         "OK " + to_string(file_size) + "\n";
 
@@ -209,10 +329,9 @@ bool handle_get(
     }
 
     log_message(
-        "Transfer method: sendfile (zero-copy)"
+        "Transfer method: sendfile"
     );
 
-    // 零拷贝文件传输
     bool success = send_file_content(
         client_fd,
         file_fd,
@@ -223,26 +342,18 @@ bool handle_get(
     {
         log_message(
             "File sent successfully: " +
-            filename +
-            ", transferred: " +
-            to_string(file_size) +
-            " bytes"
+            filename
         );
     }
 
     return success;
 }
 
-// 识别并处理客户端命令
-void handle_client(int client_fd)
+// 处理已经完整接收的命令
+void handle_command(
+    int client_fd,
+    const string& command)
 {
-    string command;
-
-    if (!recv_line(client_fd, command))
-    {
-        return;
-    }
-
     log_message("Command: " + command);
 
     bool success;
@@ -260,11 +371,9 @@ void handle_client(int client_fd)
     }
     else if (command.rfind("GET ", 0) == 0)
     {
-        string filename = command.substr(4);
-
         success = handle_get(
             client_fd,
-            filename
+            command.substr(4)
         );
     }
     else
@@ -284,17 +393,34 @@ void handle_client(int client_fd)
     }
 }
 
-// 工作线程执行的客户端任务
-void serve_client(int client_fd)
+// 工作线程处理客户端
+void serve_client(
+    int client_fd,
+    const string& command)
 {
     FdGuard client_guard{client_fd};
 
+    // 工作线程使用阻塞式发送
+    if (!set_blocking(client_fd) ||
+        !set_send_timeout(client_fd))
+    {
+        log_message(
+            "Cannot configure client socket.",
+            true
+        );
+
+        return;
+    }
+
     log_message(
-        "Client connected, fd = " +
+        "Worker handling client fd = " +
         to_string(client_fd)
     );
 
-    handle_client(client_fd);
+    handle_command(
+        client_fd,
+        command
+    );
 
     log_message(
         "Client finished, fd = " +
@@ -302,15 +428,363 @@ void serve_client(int client_fd)
     );
 }
 
+// 关闭等待中的客户端
+void remove_connection(
+    int epoll_fd,
+    ConnectionMap& connections,
+    uint64_t id)
+{
+    auto it = connections.find(id);
+
+    if (it == connections.end())
+    {
+        return;
+    }
+
+    int fd = it->second.fd;
+
+    epoll_ctl(
+        epoll_fd,
+        EPOLL_CTL_DEL,
+        fd,
+        nullptr
+    );
+
+    close(fd);
+
+    connections.erase(it);
+}
+
+// 将完整请求交给线程池
+void dispatch_connection(
+    int epoll_fd,
+    ConnectionMap& connections,
+    uint64_t id,
+    ThreadPool& pool)
+{
+    auto it = connections.find(id);
+
+    if (it == connections.end())
+    {
+        return;
+    }
+
+    int fd = it->second.fd;
+
+    FdGuard guard{fd};
+
+    string command = move(
+        it->second.command
+    );
+
+    // 移出 epoll，避免主线程和工作线程
+    // 同时操作同一个客户端 Socket
+    int result = epoll_ctl(
+        epoll_fd,
+        EPOLL_CTL_DEL,
+        fd,
+        nullptr
+    );
+
+    connections.erase(it);
+
+    if (result == -1)
+    {
+        log_message(
+            "Cannot remove client from epoll.",
+            true
+        );
+
+        return;
+    }
+
+    bool accepted = pool.submit(
+        [fd, command = move(command)]()
+        {
+            serve_client(
+                fd,
+                command
+            );
+        }
+    );
+
+    if (accepted)
+    {
+        // 文件描述符所有权移交工作线程
+        guard.fd = -1;
+    }
+    else
+    {
+        log_message(
+            "Thread pool is busy.",
+            true
+        );
+
+        send_all(
+            fd,
+            "ERR server busy\n"
+        );
+    }
+}
+
+// 处理新客户端连接
+void accept_connections(
+    int listen_fd,
+    int epoll_fd,
+    ConnectionMap& connections,
+    uint64_t& next_id)
+{
+    // 限制每轮接受数量，避免其他事件饥饿
+    for (int i = 0; i < 64; ++i)
+    {
+        int client_fd = accept4(
+            listen_fd,
+            nullptr,
+            nullptr,
+            SOCK_NONBLOCK | SOCK_CLOEXEC
+        );
+
+        if (client_fd == -1)
+        {
+            if (errno == EINTR)
+            {
+                continue;
+            }
+
+            if (errno == EAGAIN ||
+                errno == EWOULDBLOCK)
+            {
+                break;
+            }
+
+            perror("accept4");
+
+            break;
+        }
+
+        FdGuard guard{client_fd};
+
+        if (connections.size() >= MAX_CONNECTIONS)
+        {
+            send_all(
+                client_fd,
+                "ERR too many connections\n"
+            );
+
+            continue;
+        }
+
+        uint64_t id = next_id++;
+
+        if (!add_event(
+                epoll_fd,
+                client_fd,
+                id,
+                EPOLLIN | EPOLLRDHUP))
+        {
+            perror("epoll_ctl ADD client");
+
+            continue;
+        }
+
+        connections.emplace(
+            id,
+            Connection{
+                client_fd,
+                "",
+                Clock::now() +
+                chrono::seconds(COMMAND_TIMEOUT)
+            }
+        );
+
+        // 客户端由连接表负责管理
+        guard.fd = -1;
+
+        log_message(
+            "Client registered in epoll, fd = " +
+            to_string(client_fd)
+        );
+    }
+}
+
+// 非阻塞接收客户端命令
+void receive_command(
+    int epoll_fd,
+    ConnectionMap& connections,
+    uint64_t id,
+    uint32_t events,
+    ThreadPool& pool)
+{
+    auto it = connections.find(id);
+
+    if (it == connections.end())
+    {
+        return;
+    }
+
+    Connection& client = it->second;
+
+    if (Clock::now() >= client.deadline)
+    {
+        send_all(
+            client.fd,
+            "ERR command timeout\n"
+        );
+
+        remove_connection(
+            epoll_fd,
+            connections,
+            id
+        );
+
+        return;
+    }
+
+    char buffer[4096];
+
+    while (true)
+    {
+        ssize_t n = recv(
+            client.fd,
+            buffer,
+            sizeof(buffer),
+            0
+        );
+
+        if (n < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        // 数据暂时没有准备好
+        if (n < 0 &&
+            (errno == EAGAIN ||
+             errno == EWOULDBLOCK))
+        {
+            if (events &
+                (EPOLLERR |
+                 EPOLLHUP |
+                 EPOLLRDHUP))
+            {
+                remove_connection(
+                    epoll_fd,
+                    connections,
+                    id
+                );
+            }
+
+            return;
+        }
+
+        // 客户端断开或接收失败
+        if (n <= 0)
+        {
+            remove_connection(
+                epoll_fd,
+                connections,
+                id
+            );
+
+            return;
+        }
+
+        // 拼接客户端发送的数据
+        for (ssize_t i = 0; i < n; ++i)
+        {
+            char ch = buffer[i];
+
+            // 一条完整命令接收结束
+            if (ch == '\n')
+            {
+                dispatch_connection(
+                    epoll_fd,
+                    connections,
+                    id,
+                    pool
+                );
+
+                return;
+            }
+
+            if (client.command.size() >=
+                MAX_COMMAND_LENGTH)
+            {
+                send_all(
+                    client.fd,
+                    "ERR command too long\n"
+                );
+
+                remove_connection(
+                    epoll_fd,
+                    connections,
+                    id
+                );
+
+                return;
+            }
+
+            client.command.push_back(ch);
+        }
+    }
+}
+
+// 清理超过命令接收期限的客户端
+void expire_connections(
+    int epoll_fd,
+    ConnectionMap& connections)
+{
+    auto now = Clock::now();
+
+    auto it = connections.begin();
+
+    while (it != connections.end())
+    {
+        if (now >= it->second.deadline)
+        {
+            int fd = it->second.fd;
+
+            log_message(
+                "Command timeout, fd = " +
+                to_string(fd)
+            );
+
+            send_all(
+                fd,
+                "ERR command timeout\n"
+            );
+
+            epoll_ctl(
+                epoll_fd,
+                EPOLL_CTL_DEL,
+                fd,
+                nullptr
+            );
+
+            close(fd);
+
+            it = connections.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
 // 主程序
 int main()
 {
-    // 忽略 SIGPIPE，防止客户端断开导致服务器退出
-    if (!init_signals())
+    // 初始化信号文件描述符
+    int signal_fd = init_signals();
+
+    if (signal_fd == -1)
     {
         return 1;
     }
 
+    FdGuard signal_guard{signal_fd};
+
+    // 创建共享目录
     error_code ec;
 
     fs::create_directories(
@@ -326,10 +800,10 @@ int main()
         return 1;
     }
 
-    // 创建监听 Socket
+    // 创建非阻塞监听 Socket
     int listen_fd = socket(
         AF_INET,
-        SOCK_STREAM,
+        SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC,
         0
     );
 
@@ -341,7 +815,6 @@ int main()
 
     FdGuard listen_guard{listen_fd};
 
-    // 设置地址复用
     int option = 1;
 
     if (setsockopt(
@@ -355,14 +828,12 @@ int main()
         return 1;
     }
 
-    // 配置服务器地址
     sockaddr_in address{};
 
     address.sin_family = AF_INET;
     address.sin_port = htons(DEFAULT_PORT);
     address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    // 绑定地址
     if (bind(
             listen_fd,
             reinterpret_cast<sockaddr*>(&address),
@@ -372,21 +843,60 @@ int main()
         return 1;
     }
 
-    // 开始监听
     if (listen(listen_fd, 128) == -1)
     {
         perror("listen");
         return 1;
     }
 
-    // 初始化线程池
-    constexpr size_t WORKER_COUNT = 4;
-    constexpr size_t MAX_PENDING = 64;
+    // 创建 epoll 实例
+    int epoll_fd = epoll_create1(
+        EPOLL_CLOEXEC
+    );
 
+    if (epoll_fd == -1)
+    {
+        perror("epoll_create1");
+        return 1;
+    }
+
+    FdGuard epoll_guard{epoll_fd};
+
+    // 注册监听 Socket
+    if (!add_event(
+            epoll_fd,
+            listen_fd,
+            LISTEN_EVENT,
+            EPOLLIN))
+    {
+        perror("epoll_ctl ADD listen");
+        return 1;
+    }
+
+    // 注册信号文件描述符
+    if (!add_event(
+            epoll_fd,
+            signal_fd,
+            SIGNAL_EVENT,
+            EPOLLIN))
+    {
+        perror("epoll_ctl ADD signal");
+        return 1;
+    }
+
+    // 初始化线程池
     ThreadPool pool(
         WORKER_COUNT,
-        MAX_PENDING
+        MAX_PENDING_TASKS
     );
+
+    // 保存等待接收命令的客户端
+    ConnectionMap connections;
+
+    // 0 和 1 已保留给特殊事件
+    uint64_t next_id = 2;
+
+    epoll_event events[MAX_EVENTS];
 
     cout << "================================"
          << endl;
@@ -400,17 +910,17 @@ int main()
     cout << "Listening on: 127.0.0.1:"
          << DEFAULT_PORT << endl;
 
-    cout << "Shared directory: shared_files/"
+    cout << "I/O mode: epoll (LT)"
          << endl;
 
     cout << "Worker threads: "
          << WORKER_COUNT << endl;
 
-    cout << "Maximum pending tasks: "
-         << MAX_PENDING << endl;
+    cout << "Maximum pending connections: "
+         << MAX_CONNECTIONS << endl;
 
-    cout << "Socket operation timeout: 15s"
-         << endl;
+    cout << "Command timeout: "
+         << COMMAND_TIMEOUT << "s" << endl;
 
     cout << "Transfer method: sendfile"
          << endl;
@@ -418,75 +928,102 @@ int main()
     cout << "================================"
          << endl;
 
-    // 主线程持续接受客户端连接
-    while (true)
+    bool running = true;
+
+    // epoll 主事件循环
+    while (running)
     {
-        int client_fd = accept(
-            listen_fd,
-            nullptr,
-            nullptr
+        int count = epoll_wait(
+            epoll_fd,
+            events,
+            MAX_EVENTS,
+            1000
         );
 
-        if (client_fd == -1)
+        if (count == -1)
         {
             if (errno == EINTR)
             {
                 continue;
             }
 
-            perror("accept");
+            perror("epoll_wait");
+
             break;
         }
 
-        // 设置 Socket 收发超时
-        timeval timeout{15, 0};
-
-        if (setsockopt(
-                client_fd,
-                SOL_SOCKET,
-                SO_RCVTIMEO,
-                &timeout,
-                sizeof(timeout)) == -1 ||
-            setsockopt(
-                client_fd,
-                SOL_SOCKET,
-                SO_SNDTIMEO,
-                &timeout,
-                sizeof(timeout)) == -1)
+        for (int i = 0; i < count; ++i)
         {
-            log_message(
-                "Cannot set socket timeout.",
-                true
-            );
+            uint64_t id = events[i].data.u64;
 
-            close(client_fd);
+            if (id == LISTEN_EVENT)
+            {
+                accept_connections(
+                    listen_fd,
+                    epoll_fd,
+                    connections,
+                    next_id
+                );
+            }
+            else if (id == SIGNAL_EVENT)
+            {
+                signalfd_siginfo info{};
 
-            continue;
+                ssize_t n = read(
+                    signal_fd,
+                    &info,
+                    sizeof(info)
+                );
+
+                if (n == sizeof(info))
+                {
+                    log_message(
+                        "Shutdown requested."
+                    );
+
+                    running = false;
+
+                    break;
+                }
+            }
+            else
+            {
+                receive_command(
+                    epoll_fd,
+                    connections,
+                    id,
+                    events[i].events,
+                    pool
+                );
+            }
         }
 
-        // 将客户端任务交给线程池
-        bool accepted = pool.submit(
-            [client_fd]()
-            {
-                serve_client(client_fd);
-            }
-        );
-
-        if (!accepted)
+        if (running)
         {
-            log_message(
-                "Task queue is full.",
-                true
+            expire_connections(
+                epoll_fd,
+                connections
             );
-
-            send_all(
-                client_fd,
-                "ERR server busy\n"
-            );
-
-            close(client_fd);
         }
     }
 
+    // 关闭尚未提交给线程池的客户端
+    for (auto& entry : connections)
+    {
+        close(entry.second.fd);
+    }
+
+    connections.clear();
+
+    // 停止接受新连接
+    close(listen_fd);
+
+    listen_guard.fd = -1;
+
+    log_message(
+        "Waiting for worker threads to finish."
+    );
+
+    // ThreadPool 析构函数负责等待任务完成
     return 0;
 }
