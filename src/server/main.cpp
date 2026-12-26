@@ -3,6 +3,7 @@
 #include <string_view>
 #include <cstdio>
 #include <cerrno>
+#include <cstring>
 #include <algorithm>
 #include <filesystem>
 #include <cstdint>
@@ -10,8 +11,10 @@
 #include <thread>
 
 #include <unistd.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/sendfile.h>
 #include <netinet/in.h>
 
 #include "unixshare/net.hpp"
@@ -25,6 +28,20 @@ namespace fs = filesystem;
 
 // 日志互斥锁
 mutex log_mutex;
+
+// 自动管理文件描述符
+struct FdGuard
+{
+    int fd;
+
+    ~FdGuard()
+    {
+        if (fd >= 0)
+        {
+            close(fd);
+        }
+    }
+};
 
 // 线程安全的日志输出
 void log_message(
@@ -41,6 +58,27 @@ void log_message(
            << "] "
            << message
            << endl;
+}
+
+// 初始化信号处理
+bool init_signals()
+{
+    struct sigaction action{};
+
+    action.sa_handler = SIG_IGN;
+
+    sigemptyset(&action.sa_mask);
+
+    if (sigaction(
+            SIGPIPE,
+            &action,
+            nullptr) == -1)
+    {
+        perror("sigaction");
+        return false;
+    }
+
+    return true;
 }
 
 // 发送文件列表
@@ -63,6 +101,75 @@ bool handle_list(int client_fd)
            send_all(client_fd, files);
 }
 
+// 使用 sendfile 传输文件内容
+bool send_file_content(
+    int client_fd,
+    int file_fd,
+    uint64_t file_size)
+{
+    // 文件传输起始位置
+    off_t offset = 0;
+
+    uint64_t remaining = file_size;
+
+    // 单次最多传输 1 MiB
+    constexpr size_t CHUNK_SIZE = 1024 * 1024;
+
+    while (remaining > 0)
+    {
+        size_t count = static_cast<size_t>(
+            min<uint64_t>(
+                remaining,
+                CHUNK_SIZE
+            )
+        );
+
+        ssize_t sent_bytes = sendfile(
+            client_fd,
+            file_fd,
+            &offset,
+            count
+        );
+
+        // 被信号中断，重新尝试
+        if (sent_bytes < 0 && errno == EINTR)
+        {
+            continue;
+        }
+
+        // 发送失败
+        if (sent_bytes < 0)
+        {
+            int error_code = errno;
+
+            log_message(
+                "sendfile failed: " +
+                string(strerror(error_code)),
+                true
+            );
+
+            return false;
+        }
+
+        // 提前到达文件末尾
+        if (sent_bytes == 0)
+        {
+            log_message(
+                "Unexpected end of file.",
+                true
+            );
+
+            return false;
+        }
+
+        remaining -= static_cast<uint64_t>(
+            sent_bytes
+        );
+    }
+
+    return true;
+}
+
 // 处理文件下载请求
 bool handle_get(
     int client_fd,
@@ -83,73 +190,43 @@ bool handle_get(
         );
     }
 
+    // 自动关闭文件描述符
+    FdGuard file_guard{file_fd};
+
     log_message(
         "Download request: " + filename +
         ", size: " + to_string(file_size) +
         " bytes"
     );
 
+    // 先发送文件长度
     string header =
         "OK " + to_string(file_size) + "\n";
 
     if (!send_all(client_fd, header))
     {
-        close(file_fd);
         return false;
     }
 
-    char buffer[65536];
+    log_message(
+        "Transfer method: sendfile (zero-copy)"
+    );
 
-    uint64_t remaining = file_size;
-
-    bool success = true;
-
-    while (remaining > 0)
-    {
-        size_t wanted = static_cast<size_t>(
-            min<uint64_t>(
-                remaining,
-                sizeof(buffer)
-            )
-        );
-
-        ssize_t n = read(
-            file_fd,
-            buffer,
-            wanted
-        );
-
-        if (n < 0 && errno == EINTR)
-        {
-            continue;
-        }
-
-        if (n <= 0)
-        {
-            success = false;
-            break;
-        }
-
-        if (!send_all(
-                client_fd,
-                string_view(
-                    buffer,
-                    static_cast<size_t>(n)
-                )))
-        {
-            success = false;
-            break;
-        }
-
-        remaining -= static_cast<uint64_t>(n);
-    }
-
-    close(file_fd);
+    // 零拷贝文件传输
+    bool success = send_file_content(
+        client_fd,
+        file_fd,
+        file_size
+    );
 
     if (success)
     {
         log_message(
-            "File sent successfully: " + filename
+            "File sent successfully: " +
+            filename +
+            ", transferred: " +
+            to_string(file_size) +
+            " bytes"
         );
     }
 
@@ -210,18 +287,7 @@ void handle_client(int client_fd)
 // 工作线程执行的客户端任务
 void serve_client(int client_fd)
 {
-    // RAII：任务结束时自动关闭文件描述符
-    struct ClientGuard
-    {
-        int fd;
-
-        ~ClientGuard()
-        {
-            close(fd);
-        }
-    };
-
-    ClientGuard guard{client_fd};
+    FdGuard client_guard{client_fd};
 
     log_message(
         "Client connected, fd = " +
@@ -239,6 +305,12 @@ void serve_client(int client_fd)
 // 主程序
 int main()
 {
+    // 忽略 SIGPIPE，防止客户端断开导致服务器退出
+    if (!init_signals())
+    {
+        return 1;
+    }
+
     error_code ec;
 
     fs::create_directories(
@@ -267,6 +339,8 @@ int main()
         return 1;
     }
 
+    FdGuard listen_guard{listen_fd};
+
     // 设置地址复用
     int option = 1;
 
@@ -278,7 +352,6 @@ int main()
             sizeof(option)) == -1)
     {
         perror("setsockopt");
-        close(listen_fd);
         return 1;
     }
 
@@ -296,7 +369,6 @@ int main()
             sizeof(address)) == -1)
     {
         perror("bind");
-        close(listen_fd);
         return 1;
     }
 
@@ -304,7 +376,6 @@ int main()
     if (listen(listen_fd, 128) == -1)
     {
         perror("listen");
-        close(listen_fd);
         return 1;
     }
 
@@ -319,20 +390,31 @@ int main()
 
     cout << "================================"
          << endl;
+
     cout << "       UnixShare Server"
          << endl;
+
     cout << "================================"
          << endl;
+
     cout << "Listening on: 127.0.0.1:"
          << DEFAULT_PORT << endl;
+
     cout << "Shared directory: shared_files/"
          << endl;
+
     cout << "Worker threads: "
          << WORKER_COUNT << endl;
+
     cout << "Maximum pending tasks: "
          << MAX_PENDING << endl;
+
     cout << "Socket operation timeout: 15s"
          << endl;
+
+    cout << "Transfer method: sendfile"
+         << endl;
+
     cout << "================================"
          << endl;
 
@@ -382,7 +464,7 @@ int main()
             continue;
         }
 
-        // 将客户端处理任务提交给线程池
+        // 将客户端任务交给线程池
         bool accepted = pool.submit(
             [client_fd]()
             {
@@ -390,7 +472,6 @@ int main()
             }
         );
 
-        // 任务队列已满
         if (!accepted)
         {
             log_message(
@@ -406,8 +487,6 @@ int main()
             close(client_fd);
         }
     }
-
-    close(listen_fd);
 
     return 0;
 }
